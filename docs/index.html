@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>C++ Circle Rasterizer & Best-Fit Curve Demo</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; padding: 24px; background: #f6f8fa; color: #1f2328; display: flex; flex-direction: column; align-items: center; }
+    .card { background: #fff; border: 1px solid #d0d7de; border-radius: 10px; padding: 20px; max-width: 620px; width: 100%; box-shadow: 0 2px 8px rgba(0,0,0,0.04); }
+    h1 { font-size: 1.25rem; margin: 0 0 6px; }
+    p.sub { margin: 0 0 16px; color: #57606a; font-size: 0.9rem; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    button { padding: 8px 12px; border: 1px solid #d0d7de; border-radius: 6px; background: #f6f8fa; cursor: pointer; font-weight: 600; font-size: 0.85rem; }
+    button.active { background: #0969da; color: #fff; border-color: #0969da; }
+    button.action { background: #fff; }
+    button:hover:not(.active) { background: #eaeef2; }
+    canvas { display: block; width: 100%; max-width: 520px; height: auto; aspect-ratio: 1 / 1; margin: 0 auto; border: 1px solid #d0d7de; border-radius: 6px; background: #fff; cursor: crosshair; }
+    .status { margin-top: 12px; font-size: 0.85rem; color: #24292f; background: #f6f8fa; padding: 10px 12px; border-radius: 6px; border: 1px solid #d0d7de; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>C++ Computational Geometry &amp; Rasterization Demo</h1>
+    <p class="sub">Interactive browser port of the C++ OpenGL/GLUT assignment algorithms (20&times;20 logical grid).</p>
+
+    <div class="toolbar">
+      <button id="btnMode1" class="active">Problem 1: Circle Rasterizer</button>
+      <button id="btnMode2">Problem 2 &amp; Extra Credit: Best Fit</button>
+      <button id="btnCircle" class="action" style="display:none;">Best-Fit Circle (G)</button>
+      <button id="btnEllipse" class="action" style="display:none;">Best-Fit Ellipse (E)</button>
+      <button id="btnClear" class="action">Clear (C)</button>
+    </div>
+
+    <canvas id="gridCanvas" width="520" height="520"></canvas>
+    <div id="statusText" class="status">Problem 1: Click and drag anywhere on the 20&times;20 grid to rasterize a circle.</div>
+  </div>
+
+  <script>
+    const GRID_SIZE = 20;
+    const canvas = document.getElementById("gridCanvas");
+    const ctx = canvas.getContext("2d");
+    const statusText = document.getElementById("statusText");
+
+    let mode = 1; // 1 = Rasterizer, 2 = Best-Fit
+    let isDragging = false;
+    let userCircle = null;
+    let rasterResult = null;
+    let selected = Array.from({ length: GRID_SIZE }, () => Array(GRID_SIZE).fill(false));
+    let fittedCircle = null;
+    let fittedEllipse = null;
+
+    function getMetrics() {
+      const margin = canvas.width * 0.06;
+      const span = canvas.width - 2 * margin;
+      const spacing = span / (GRID_SIZE - 1);
+      return { originX: margin, originY: margin, spacing };
+    }
+
+    function pixelToGrid(px, py) {
+      const { originX, originY, spacing } = getMetrics();
+      return { x: (px - originX) / spacing, y: (py - originY) / spacing };
+    }
+
+    function gridToPixel(gx, gy) {
+      const { originX, originY, spacing } = getMetrics();
+      return { x: originX + gx * spacing, y: originY + gy * spacing };
+    }
+
+    function rasterizeCircle(circle) {
+      const highlighted = [];
+      let minDist = Infinity, maxDist = 0, closest = { col: 0, row: 0 }, closestDelta = Infinity;
+      for (let r = 0; r < GRID_SIZE; r++) {
+        for (let c = 0; c < GRID_SIZE; c++) {
+          const dist = Math.hypot(c - circle.cx, r - circle.cy);
+          const err = Math.abs(dist - circle.r);
+          if (err < closestDelta) { closestDelta = err; closest = { col: c, row: r }; }
+          if (err <= 0.5) {
+            highlighted.push({ col: c, row: r });
+            minDist = Math.min(minDist, dist);
+            maxDist = Math.max(maxDist, dist);
+          }
+        }
+      }
+      if (highlighted.length === 0) {
+        highlighted.push(closest);
+        minDist = maxDist = Math.hypot(closest.col - circle.cx, closest.row - circle.cy);
+      }
+      return { highlighted, innerRadius: minDist, outerRadius: maxDist };
+    }
+
+    function solveLinear3x3(A, b) {
+      const M = A.map((row, i) => [...row, b[i]]);
+      for (let col = 0; col < 3; col++) {
+        let pivot = col;
+        for (let r = col + 1; r < 3; r++) if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
+        if (Math.abs(M[pivot][col]) < 1e-10) return null;
+        [M[col], M[pivot]] = [M[pivot], M[col]];
+        for (let r = col + 1; r < 3; r++) {
+          const f = M[r][col] / M[col][col];
+          for (let k = col; k < 4; k++) M[r][k] -= f * M[col][k];
+        }
+      }
+      const x = [0, 0, 0];
+      for (let r = 2; r >= 0; r--) {
+        let sum = M[r][3];
+        for (let c = r + 1; c < 3; c++) sum -= M[r][c] * x[c];
+        x[r] = sum / M[r][r];
+      }
+      return x;
+    }
+
+    function fitBestCircle(pts) {
+      if (pts.length < 3) return null;
+      const mean = pts.reduce((acc, p) => ({ x: acc.x + p.x / pts.length, y: acc.y + p.y / pts.length }), { x: 0, y: 0 });
+      const ATA = [[0,0,0],[0,0,0],[0,0,0]], ATb = [0,0,0];
+      for (const p of pts) {
+        const u = p.x - mean.x, v = p.y - mean.y, rhs = u*u + v*v, row = [2*u, 2*v, 1];
+        for (let r = 0; r < 3; r++) {
+          ATb[r] += row[r] * rhs;
+          for (let c = 0; c < 3; c++) ATA[r][c] += row[r] * row[c];
+        }
+      }
+      const p0 = solveLinear3x3(ATA, ATb);
+      if (!p0) return null;
+      let [xc, yc] = p0;
+      const rSq = p0[2] + xc*xc + yc*yc;
+      if (rSq <= 1e-10) return null;
+      let R = Math.sqrt(rSq);
+
+      for (let iter = 0; iter < 20; iter++) {
+        const JTJ = [[1e-9,0,0],[0,1e-9,0],[0,0,1e-9]], negJTr = [0,0,0];
+        for (const p of pts) {
+          const u = p.x - mean.x, v = p.y - mean.y, dist = Math.hypot(u - xc, v - yc);
+          if (dist < 1e-10) continue;
+          const res = dist - R, J = [-(u - xc)/dist, -(v - yc)/dist, -1];
+          for (let r = 0; r < 3; r++) {
+            negJTr[r] -= J[r] * res;
+            for (let c = 0; c < 3; c++) JTJ[r][c] += J[r] * J[c];
+          }
+        }
+        const delta = solveLinear3x3(JTJ, negJTr);
+        if (!delta) break;
+        xc += delta[0]; yc += delta[1]; R += delta[2];
+      }
+      return R > 1e-6 ? { cx: xc + mean.x, cy: yc + mean.y, r: R } : null;
+    }
+
+    function fitBestEllipse(pts) {
+      if (pts.length < 5) return null;
+      const mean = pts.reduce((acc, p) => ({ x: acc.x + p.x / pts.length, y: acc.y + p.y / pts.length }), { x: 0, y: 0 });
+      let maxSpan = 0;
+      for (const p of pts) maxSpan = Math.max(maxSpan, Math.abs(p.x - mean.x), Math.abs(p.y - mean.y));
+      if (maxSpan < 1e-10) return null;
+      const scale = 1 / maxSpan;
+
+      const S1 = [[0,0,0],[0,0,0],[0,0,0]], S2 = [[0,0,0],[0,0,0],[0,0,0]], S3 = [[0,0,0],[0,0,0],[0,0,0]];
+      for (const p of pts) {
+        const x = (p.x - mean.x) * scale, y = (p.y - mean.y) * scale;
+        const d1 = [x*x, x*y, y*y], d2 = [x, y, 1];
+        for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+          S1[r][c] += d1[r]*d1[c]; S2[r][c] += d1[r]*d2[c]; S3[r][c] += d2[r]*d2[c];
+        }
+      }
+      const det = S3[0][0]*(S3[1][1]*S3[2][2]-S3[1][2]*S3[2][1]) - S3[0][1]*(S3[1][0]*S3[2][2]-S3[1][2]*S3[2][0]) + S3[0][2]*(S3[1][0]*S3[2][1]-S3[1][1]*S3[2][0]);
+      if (Math.abs(det) < 1e-12) return null;
+      const invS3 = [
+        [(S3[1][1]*S3[2][2]-S3[1][2]*S3[2][1])/det, -(S3[0][1]*S3[2][2]-S3[0][2]*S3[2][1])/det, (S3[0][1]*S3[1][2]-S3[0][2]*S3[1][1])/det],
+        [-(S3[1][0]*S3[2][2]-S3[1][2]*S3[2][0])/det, (S3[0][0]*S3[2][2]-S3[0][2]*S3[2][0])/det, -(S3[0][0]*S3[1][2]-S3[0][2]*S3[1][0])/det],
+        [(S3[1][0]*S3[2][1]-S3[1][1]*S3[2][0])/det, -(S3[0][0]*S3[2][1]-S3[0][1]*S3[2][0])/det, (S3[0][0]*S3[1][1]-S3[0][1]*S3[1][0])/det]
+      ];
+      const T = [[0,0,0],[0,0,0],[0,0,0]];
+      for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) for (let k = 0; k < 3; k++) T[r][c] -= invS3[r][k] * S2[c][k];
+      const M0 = S1.map((row, r) => row.map((val, c) => val + S2[r][0]*T[0][c] + S2[r][1]*T[1][c] + S2[r][2]*T[2][c]));
+      const M = [
+        [0.5*M0[2][0], 0.5*M0[2][1], 0.5*M0[2][2]],
+        [-M0[1][0], -M0[1][1], -M0[1][2]],
+        [0.5*M0[0][0], 0.5*M0[0][1], 0.5*M0[0][2]]
+      ];
+
+      let H = M.map(r => [...r]);
+      for (let iter = 0; iter < 80; iter++) {
+        const Q = [[1,0,0],[0,1,0],[0,0,1]];
+        for (let k = 0; k < 2; k++) {
+          const r = Math.hypot(H[k][k], H[k+1][k]);
+          if (r > 1e-15) {
+            const c = H[k][k]/r, s = -H[k+1][k]/r;
+            for (let j = 0; j < 3; j++) {
+              const t1 = c*H[k][j] - s*H[k+1][j], t2 = s*H[k][j] + c*H[k+1][j];
+              H[k][j] = t1; H[k+1][j] = t2;
+              const q1 = c*Q[k][j] - s*Q[k+1][j], q2 = s*Q[k][j] + c*Q[k+1][j];
+              Q[k][j] = q1; Q[k+1][j] = q2;
+            }
+          }
+        }
+        const nextH = [[0,0,0],[0,0,0],[0,0,0]];
+        for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) nextH[i][j] += H[i][k]*Q[j][k];
+        H = nextH;
+      }
+
+      for (let idx = 0; idx < 3; idx++) {
+        const lam = H[idx][idx];
+        const A = [[M[0][0]-lam, M[0][1], M[0][2]], [M[1][0], M[1][1]-lam, M[1][2]], [M[2][0], M[2][1], M[2][2]-lam]];
+        const cands = [
+          [A[0][1]*A[1][2]-A[0][2]*A[1][1], A[0][2]*A[1][0]-A[0][0]*A[1][2], A[0][0]*A[1][1]-A[0][1]*A[1][0]],
+          [A[0][1]*A[2][2]-A[0][2]*A[2][1], A[0][2]*A[2][0]-A[0][0]*A[2][2], A[0][0]*A[2][1]-A[0][1]*A[2][0]],
+          [A[1][1]*A[2][2]-A[1][2]*A[2][1], A[1][2]*A[2][0]-A[1][0]*A[2][2], A[1][0]*A[2][1]-A[1][1]*A[2][0]]
+        ];
+        cands.sort((u, v) => Math.hypot(...v) - Math.hypot(...u));
+        const norm = Math.hypot(...cands[0]);
+        if (norm < 1e-15) continue;
+        let [a, b, c] = cands[0].map(v => v / norm);
+        if (4*a*c - b*b > 1e-10) {
+          let [d, e, f] = [0, 1, 2].map(r => T[r][0]*a + T[r][1]*b + T[r][2]*c);
+          if (a < 0) { a=-a; b=-b; c=-c; d=-d; e=-e; f=-f; }
+          const denom = b*b - 4*a*c;
+          if (denom >= -1e-10) return null;
+          const ncx = (2*c*d - b*e)/denom, ncy = (2*a*e - b*d)/denom;
+          const num = 2*(a*e*e + c*d*d - b*d*e + denom*f), term = Math.hypot(a - c, b);
+          const rxSq = num / (denom * (term - (a + c))), rySq = num / (denom * (-term - (a + c)));
+          if (rxSq <= 1e-10 || rySq <= 1e-10) return null;
+          const theta = Math.abs(b) > 1e-10 ? 0.5 * Math.atan2(b, a - c) : (a > c ? Math.PI / 2 : 0);
+          return { cx: ncx/scale + mean.x, cy: ncy/scale + mean.y, rx: Math.sqrt(rxSq)/scale, ry: Math.sqrt(rySq)/scale, angle: theta };
+        }
+      }
+      return null;
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const { spacing } = getMetrics();
+      const highlightSet = new Set((rasterResult?.highlighted || []).map(p => `${p.col},${p.row}`));
+
+      for (let r = 0; r < GRID_SIZE; r++) {
+        for (let c = 0; c < GRID_SIZE; c++) {
+          const px = gridToPixel(c, r);
+          const isBlue = mode === 1 ? (!isDragging && highlightSet.has(`${c},${r}`)) : selected[r][c];
+          ctx.beginPath();
+          ctx.arc(px.x, px.y, 4.8, 0, Math.PI * 2);
+          ctx.fillStyle = isBlue ? "rgb(0, 60, 230)" : "rgb(175, 175, 175)";
+          ctx.fill();
+        }
+      }
+
+      if (mode === 1 && userCircle && userCircle.r > 0) {
+        const cPx = gridToPixel(userCircle.cx, userCircle.cy);
+        const rPx = userCircle.r * spacing;
+        ctx.beginPath();
+        ctx.arc(cPx.x, cPx.y, rPx, 0, Math.PI * 2);
+        ctx.lineWidth = isDragging ? 1.4 : 3.2;
+        ctx.strokeStyle = isDragging ? "rgb(0, 100, 220)" : "rgb(0, 50, 210)";
+        ctx.stroke();
+
+        if (!isDragging && rasterResult) {
+          for (const rad of [rasterResult.innerRadius, rasterResult.outerRadius]) {
+            if (rad * spacing > 0.5) {
+              ctx.beginPath();
+              ctx.arc(cPx.x, cPx.y, rad * spacing, 0, Math.PI * 2);
+              ctx.lineWidth = 1.2;
+              ctx.strokeStyle = "rgb(225, 25, 25)";
+              ctx.stroke();
+            }
+          }
+        }
+      }
+
+      if (mode === 2) {
+        if (fittedCircle) {
+          const cPx = gridToPixel(fittedCircle.cx, fittedCircle.cy);
+          ctx.beginPath();
+          ctx.arc(cPx.x, cPx.y, fittedCircle.r * spacing, 0, Math.PI * 2);
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = "rgb(0, 70, 220)";
+          ctx.stroke();
+        }
+        if (fittedEllipse) {
+          const cPx = gridToPixel(fittedEllipse.cx, fittedEllipse.cy);
+          ctx.beginPath();
+          ctx.ellipse(cPx.x, cPx.y, fittedEllipse.rx * spacing, fittedEllipse.ry * spacing, fittedEllipse.angle, 0, Math.PI * 2);
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = "rgb(15, 155, 65)";
+          ctx.stroke();
+        }
+      }
+    }
+
+    function getCanvasCoords(e) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: (e.clientX - rect.left) * (canvas.width / rect.width),
+        y: (e.clientY - rect.top) * (canvas.height / rect.height)
+      };
+    }
+
+    canvas.addEventListener("mousedown", (e) => {
+      const { x, y } = getCanvasCoords(e);
+      if (mode === 1) {
+        const g = pixelToGrid(x, y);
+        userCircle = { cx: g.x, cy: g.y, r: 0 };
+        rasterResult = null;
+        isDragging = true;
+      } else {
+        const g = pixelToGrid(x, y);
+        const c = Math.round(g.x), r = Math.round(g.y);
+        if (c >= 0 && c < GRID_SIZE && r >= 0 && r < GRID_SIZE && Math.hypot(g.x - c, g.y - r) <= 0.42) {
+          selected[r][c] = !selected[r][c];
+          fittedCircle = null;
+          fittedEllipse = null;
+        }
+      }
+      draw();
+    });
+
+    canvas.addEventListener("mousemove", (e) => {
+      if (mode === 1 && isDragging && userCircle) {
+        const { x, y } = getCanvasCoords(e);
+        const g = pixelToGrid(x, y);
+        userCircle.r = Math.hypot(g.x - userCircle.cx, g.y - userCircle.cy);
+        draw();
+      }
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (mode === 1 && isDragging) {
+        isDragging = false;
+        if (userCircle && userCircle.r > 0.05) {
+          rasterResult = rasterizeCircle(userCircle);
+          statusText.textContent = `Rasterized ${rasterResult.highlighted.length} grid points | Inner R: ${rasterResult.innerRadius.toFixed(2)}, Outer R: ${rasterResult.outerRadius.toFixed(2)}`;
+        } else {
+          userCircle = null;
+        }
+        draw();
+      }
+    });
+
+    function runCircleFit() {
+      const pts = [];
+      for (let r = 0; r < GRID_SIZE; r++) for (let c = 0; c < GRID_SIZE; c++) if (selected[r][c]) pts.push({ x: c, y: r });
+      fittedCircle = fitBestCircle(pts);
+      statusText.textContent = fittedCircle
+        ? `Best-Fit Circle: Center (${fittedCircle.cx.toFixed(2)}, ${fittedCircle.cy.toFixed(2)}), Radius ${fittedCircle.r.toFixed(2)}`
+        : "Select at least 3 non-collinear points to fit a circle.";
+      draw();
+    }
+
+    function runEllipseFit() {
+      const pts = [];
+      for (let r = 0; r < GRID_SIZE; r++) for (let c = 0; c < GRID_SIZE; c++) if (selected[r][c]) pts.push({ x: c, y: r });
+      fittedEllipse = fitBestEllipse(pts);
+      statusText.textContent = fittedEllipse
+        ? `Best-Fit Ellipse: Center (${fittedEllipse.cx.toFixed(2)}, ${fittedEllipse.cy.toFixed(2)}), Axes (${fittedEllipse.rx.toFixed(2)}, ${fittedEllipse.ry.toFixed(2)})`
+        : "Select at least 5 non-degenerate points to fit an ellipse.";
+      draw();
+    }
+
+    function clearAll() {
+      userCircle = null; rasterResult = null; isDragging = false;
+      selected = Array.from({ length: GRID_SIZE }, () => Array(GRID_SIZE).fill(false));
+      fittedCircle = null; fittedEllipse = null;
+      statusText.textContent = mode === 1
+        ? "Problem 1: Click and drag anywhere on the 20×20 grid to rasterize a circle."
+        : "Problem 2: Click grid points to toggle blue/gray, then press G (Circle) or E (Ellipse).";
+      draw();
+    }
+
+    document.getElementById("btnMode1").onclick = () => {
+      mode = 1;
+      document.getElementById("btnMode1").classList.add("active");
+      document.getElementById("btnMode2").classList.remove("active");
+      document.getElementById("btnCircle").style.display = "none";
+      document.getElementById("btnEllipse").style.display = "none";
+      clearAll();
+    };
+
+    document.getElementById("btnMode2").onclick = () => {
+      mode = 2;
+      document.getElementById("btnMode2").classList.add("active");
+      document.getElementById("btnMode1").classList.remove("active");
+      document.getElementById("btnCircle").style.display = "inline-block";
+      document.getElementById("btnEllipse").style.display = "inline-block";
+      clearAll();
+    };
+
+    document.getElementById("btnCircle").onclick = runCircleFit;
+    document.getElementById("btnEllipse").onclick = runEllipseFit;
+    document.getElementById("btnClear").onclick = clearAll;
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "c" || e.key === "C") clearAll();
+      if (mode === 2 && (e.key === "g" || e.key === "G")) runCircleFit();
+      if (mode === 2 && (e.key === "e" || e.key === "E")) runEllipseFit();
+    });
+
+    draw();
+  </script>
+</body>
+</html>
